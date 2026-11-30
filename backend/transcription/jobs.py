@@ -33,6 +33,7 @@ class TranscriptionJob:
     filename: str
     provider: str
     num_speakers: int | None = None
+    language: str | None = None  # Bhashini only; None = detect per segment
     status: str = "queued"  # queued | running | completed | failed
     message: str = "Waiting to start"
     progress: float = 0.0
@@ -87,8 +88,12 @@ class TranscriptionService:
     def recent(self, limit: int = 20) -> list[TranscriptionJob]:
         return sorted(self._jobs.values(), key=lambda j: -j.created_at)[:limit]
 
-    def submit(self, upload: Path, filename: str, provider: str, num_speakers: int | None) -> TranscriptionJob:
-        job = TranscriptionJob(id=uuid.uuid4().hex[:16], filename=filename, provider=provider, num_speakers=num_speakers)
+    def submit(
+        self, upload: Path, filename: str, provider: str, num_speakers: int | None, language: str | None = None
+    ) -> TranscriptionJob:
+        job = TranscriptionJob(
+            id=uuid.uuid4().hex[:16], filename=filename, provider=provider, num_speakers=num_speakers, language=language
+        )
         self._jobs[job.id] = job
         task = asyncio.create_task(self._run(job, upload), name=f"transcribe-{job.id}")
         self._tasks.add(task)
@@ -116,7 +121,8 @@ class TranscriptionService:
                     await to_flac(self._s.ffmpeg_path, wav, flac)
                     segments = await transcriber.transcribe(flac, job.duration, progress, job.num_speakers)
                 else:
-                    segments, notes = await transcriber.transcribe(wav, job.duration, progress, job.num_speakers)
+                    extra = {"language": job.language} if job.language else {}
+                    segments, notes = await transcriber.transcribe(wav, job.duration, progress, job.num_speakers, **extra)
                 transcript = Transcript(
                     filename=job.filename,
                     provider=job.provider,

@@ -239,8 +239,46 @@ def test_transcription_api_validation(app):
         assert bad.status_code == 400 and bad.json()["error"]["code"] == "INVALID_SPEECH_PROVIDER"
         empty = c.post("/api/transcriptions", files={"file": ("a.wav", b"", "audio/wav")}, data={"speech_provider": "sarvam"})
         assert empty.json()["error"]["code"] == "EMPTY_FILE"
+        lang = c.post(
+            "/api/transcriptions",
+            files={"file": ("a.wav", b"x", "audio/wav")},
+            data={"speech_provider": "bhashini", "language": "fr"},
+        )
+        assert lang.status_code == 400 and lang.json()["error"]["code"] == "INVALID_LANGUAGE"
         assert c.get("/api/transcriptions/nope").status_code == 404
         assert c.get("/transcribe").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_bhashini_chosen_language_skips_detection(tmp_path, app):
+    from backend.transcription.bhashini_diarized import BhashiniDiarizedTranscriber
+
+    class Client:
+        detect_calls = 0
+        hints: list = []
+
+        async def detect_language(self, audio_b64, fallback):
+            Client.detect_calls += 1
+            return "hi"  # the misdetection seen on real Gujarati calls
+
+        async def transcribe(self, path, duration_ms, language_hint=None, detect=None):
+            Client.hints.append(language_hint)
+            return "text", 0, language_hint
+
+    settings = app.state.settings
+    settings.bhashini_language_detection = True
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(_wav_bytes())
+    tr = BhashiniDiarizedTranscriber(settings, Client())
+
+    async def diarize(_part, offset):
+        return [("a", offset + 0.0, offset + 0.8), ("b", offset + 1.0, offset + 1.9)]
+
+    tr._diarize_window = diarize
+    segs, _ = await tr.transcribe(wav, 2.0, lambda *_: None, None, language="gu")
+    await tr.aclose()
+    assert Client.detect_calls == 0
+    assert Client.hints == ["gu", "gu"] and [s.language for s in segs] == ["gu", "gu"]
 
 
 def test_split_label_in_one_window_maps_to_the_same_person():

@@ -249,6 +249,44 @@ def test_pick_language_rule():
     # A confident language we do not support: keep the expected language.
     assert pick([{"langCode": "ta", "langScore": 0.99}], 0.9) is None
     assert pick([], 0.9) is None
+    # Measured: every clip under ~1.5 s ("haan", "ha", "yes") is "unknown"/0.0.
+    # That is "too short to tell" - keep the hint, do not force English.
+    assert pick([{"langCode": "unknown", "scriptCode": "unknown", "langScore": 0.0}], 0.9) is None
+    # Measured: Hindi labelled Marathi with 0.998 -> Devanagari means Hindi here.
+    assert pick([{"langCode": "mr", "scriptCode": "deva", "langScore": 0.998}], 0.9) == "hi"
+    # Confident wrong label in a script we do not use (Hindi -> Kannada): keep hint.
+    assert pick([{"langCode": "kn", "scriptCode": "knda", "langScore": 0.9999}], 0.9) is None
+
+
+def test_resolve_segment_languages_borrows_speaker_then_file_language():
+    from backend.transcription.bhashini_diarized import resolve_segment_languages
+
+    spans = [("a", 0, 1), ("b", 1, 3), ("a", 4, 12), ("b", 12, 14), ("c", 14, 15)]
+    detected = [None, None, "hi", "hi", None]
+    # b's first clip borrows b's own detection; c (never detected) gets the
+    # file's main language rather than DEFAULT_LANGUAGE.
+    assert resolve_segment_languages(spans, detected, "gu") == ["hi", "hi", "hi", "hi", "hi"]
+    assert resolve_segment_languages(spans, [None] * 5, "gu") == ["gu"] * 5
+
+
+def test_resolve_segment_languages_overrides_en_misdetections_in_indic_file():
+    from backend.transcription.bhashini_diarized import resolve_segment_languages
+
+    # Gujarati call: speaker a's short clips were misdetected as English.
+    spans = [("a", 0, 2), ("b", 2, 10), ("a", 10, 13), ("a", 13, 15), ("b", 15, 25)]
+    detected = ["en", "gu", "en", "hi", "gu"]
+    assert resolve_segment_languages(spans, detected, "en") == ["hi", "gu", "hi", "hi", "gu"]
+    # A speaker with no Indic detection borrows the file's Indic language.
+    assert resolve_segment_languages(spans[:3], ["en", "gu", "en"], "en") == ["gu", "gu", "gu"]
+
+
+def test_resolve_segment_languages_keeps_english_files_english():
+    from backend.transcription.bhashini_diarized import resolve_segment_languages
+
+    spans = [("a", 0, 30), ("a", 30, 60), ("b", 60, 62)]
+    # 2 s of Hindi in 62 s is below the override share: English stays English.
+    assert resolve_segment_languages(spans, ["en", "en", "hi"], "en") == ["en", "en", "hi"]
+    assert resolve_segment_languages(spans, ["en", None, None], "gu") == ["en", "en", "en"]
 
 
 def test_float_wav_from_bhashini_is_decoded():

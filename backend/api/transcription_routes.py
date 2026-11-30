@@ -1,6 +1,6 @@
 """Transcription page API: upload a recording, poll progress, download .txt.
 
-  POST /api/transcriptions                 multipart: file, speech_provider, num_speakers
+  POST /api/transcriptions                 multipart: file, speech_provider, num_speakers, language (Bhashini: en|hi|gu)
   GET  /api/transcriptions                 recent jobs (this server run)
   GET  /api/transcriptions/{job_id}        status, progress and transcript text
   GET  /api/transcriptions/{job_id}/download   the saved .txt file
@@ -18,6 +18,7 @@ from backend.config import Settings
 from backend.errors import AppError
 from backend.providers.speech_router import UnknownSpeechProviderError, normalize_speech_provider
 from backend.transcription.jobs import TranscriptionService
+from backend.transcription.models import LANGUAGE_NAMES
 
 router = APIRouter(prefix="/api/transcriptions", tags=["transcriptions"])
 
@@ -46,6 +47,7 @@ async def create_transcription(
     file: UploadFile = File(...),
     speech_provider: str = Form("sarvam"),
     num_speakers: int | None = Form(None),
+    language: str = Form(""),
 ) -> dict:
     settings: Settings = request.app.state.settings
     try:
@@ -54,6 +56,14 @@ async def create_transcription(
         raise AppError(code="INVALID_SPEECH_PROVIDER", message=str(exc), retryable=False, status_code=400)
     if num_speakers is not None and not 1 <= num_speakers <= 20:
         raise AppError(code="INVALID_SPEAKER_COUNT", message="Number of speakers must be 1-20.", retryable=False, status_code=400)
+    language = (language or "").strip().lower() or None
+    if language is not None and language not in LANGUAGE_NAMES:
+        raise AppError(
+            code="INVALID_LANGUAGE",
+            message="Language must be one of: " + ", ".join(LANGUAGE_NAMES) + " (or empty to detect).",
+            retryable=False,
+            status_code=400,
+        )
 
     limit = settings.transcription_max_mb * 1024 * 1024
     settings.resolved_temp_dir.mkdir(parents=True, exist_ok=True)
@@ -78,7 +88,7 @@ async def create_transcription(
     if size == 0:
         upload.unlink(missing_ok=True)
         raise AppError(code="EMPTY_FILE", message="The uploaded file is empty.", retryable=False, status_code=400)
-    job = _service(request).submit(upload, file.filename or "audio", provider, num_speakers)
+    job = _service(request).submit(upload, file.filename or "audio", provider, num_speakers, language)
     return job.to_dict()
 
 

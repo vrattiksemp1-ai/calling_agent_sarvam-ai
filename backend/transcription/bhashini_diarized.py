@@ -25,7 +25,7 @@ import httpx
 
 from backend.config import Settings
 from backend.errors import AppError, ProviderUnavailableError, SttError
-from backend.providers.bhashini_client import BhashiniClient
+from backend.providers.bhashini_client import BhashiniClient, bhashini_language
 from backend.transcription.audio_prep import downsample_wav_8k, slice_wav
 from backend.transcription.models import Segment
 from backend.utils.logging import get_logger
@@ -157,6 +157,48 @@ def tidy_spans(spans: list[Span], max_len: float, gap: float = 0.5, min_len: flo
     return out
 
 
+def resolve_segment_languages(
+    spans: list[Span], detected: list[str | None], default: str, indic_share_for_en_override: float = 0.3
+) -> list[str]:
+    """Fill segments detection could not place with the speaker's main
+    language, then the file's main language, then ``default`` (by seconds).
+
+    In a file with a real share of Indian-language speech, ``en`` detections
+    are treated as misdetections and sent to the speaker's (or file's) main
+    Indian language. Measured Nov 2026 on a Gujarati phone call: short
+    Gujarati clips (and code-mixed ones up to ~6 s) were detected as ``en``,
+    and the English ASR turned them into invented English ("Shoot Check",
+    "Jesus Christ"). Indic ASR copes with English words in mixed speech; the
+    English model cannot cope with Gujarati, so this errs the safe way."""
+    per_speaker: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    overall: dict[str, float] = defaultdict(float)
+    for (gid, s, e), lang in zip(spans, detected):
+        if lang:
+            per_speaker[gid][lang] += e - s
+            overall[lang] += e - s
+
+    def top(weights: dict[str, float], exclude: str | None = None) -> str | None:
+        pool = {k: v for k, v in weights.items() if k != exclude}
+        return max(pool, key=pool.get) if pool else None
+
+    total = sum(overall.values())
+    indic_seconds = total - overall.get("en", 0.0)
+    override_en = total > 0 and indic_seconds / total >= indic_share_for_en_override
+    file_indic = top(overall, exclude="en")
+
+    file_language = (file_indic if override_en else top(overall)) or default
+    out: list[str] = []
+    for (gid, _, _), lang in zip(spans, detected):
+        speaker = per_speaker.get(gid, {})
+        if lang == "en" and override_en:
+            out.append(top(speaker, exclude="en") or file_indic or lang)
+        elif lang:
+            out.append(lang)
+        else:
+            out.append((top(speaker, exclude="en") if override_en else top(speaker)) or file_language)
+    return out
+
+
 class BhashiniDiarizedTranscriber:
     provider = "bhashini"
 
@@ -202,7 +244,12 @@ class BhashiniDiarizedTranscriber:
         duration: float,
         progress: Progress,
         num_speakers: int | None = None,  # Bhashini diarization has no such option
+        language: str | None = None,
     ) -> tuple[list[Segment], list[str]]:
+        """``language`` (en/hi/gu) skips detection and transcribes every
+        segment in it. Measured Nov 2026: on a Gujarati phone call Bhashini's
+        detector picked Hindi for every segment and the Hindi model produced
+        nonsense; the same audio forced to Gujarati came out correct."""
         notes: list[str] = []
         windows = plan_windows(
             duration, self._s.bhashini_diarization_window_seconds, self._s.bhashini_diarization_overlap_seconds
@@ -233,6 +280,31 @@ class BhashiniDiarizedTranscriber:
                 return [], notes
 
             sem = asyncio.Semaphore(max(1, self._s.bhashini_transcription_concurrency))
+            pieces = [tmp_dir / f"seg_{i}.wav" for i in range(len(spans))]
+            seconds = [0.0] * len(spans)
+            detected: list[str | None] = [None] * len(spans)
+            default_language = bhashini_language(self._s.default_language)
+            forced = bhashini_language(language) if language else None
+
+            # Pass 1: detect each segment's language. Bhashini ASR writes in
+            # whatever language it is asked for, and detection returns nothing
+            # for short clips, so undetected segments borrow the language their
+            # speaker (or the whole file) was detected in - not DEFAULT_LANGUAGE.
+            async def detect(index: int, span: Span) -> None:
+                _, s, e = span
+                async with sem:
+                    seconds[index] = slice_wav(wav_16k, s, e, pieces[index])
+                    if self._s.bhashini_language_detection and not forced:
+                        audio_b64 = base64.b64encode(pieces[index].read_bytes()).decode("ascii")
+                        detected[index] = await self._client.detect_language(audio_b64, default_language)
+
+            progress("Preparing segments" if forced else "Detecting languages", 0.4)
+            await asyncio.gather(*(detect(i, sp) for i, sp in enumerate(spans)))
+            if forced:
+                languages = [forced] * len(spans)
+            else:
+                languages = resolve_segment_languages(spans, detected, default_language)
+
             done = 0
             failed = 0
             segments: list[Segment | None] = [None] * len(spans)
@@ -241,11 +313,10 @@ class BhashiniDiarizedTranscriber:
                 nonlocal done, failed
                 gid, s, e = span
                 async with sem:
-                    piece = tmp_dir / f"seg_{index}.wav"
-                    seconds = slice_wav(wav_16k, s, e, piece)
+                    piece = pieces[index]
                     try:
                         text, _, lang = await self._client.transcribe(
-                            piece, int(seconds * 1000), language_hint=self._s.default_language
+                            piece, int(seconds[index] * 1000), language_hint=languages[index], detect=False
                         )
                         segments[index] = Segment(s, e, gid, text, lang)
                     except SttError:

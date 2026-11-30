@@ -11,6 +11,7 @@ const els = {
   dropZone: $("drop-zone"),
   dropText: $("drop-text"),
   numSpeakers: $("num-speakers"),
+  language: $("language"),
   notice: $("provider-notice"),
   btn: $("transcribe-btn"),
   error: $("error-box"),
@@ -74,6 +75,7 @@ function formatSize(bytes) {
 function applyProvider() {
   els.notice.textContent = NOTICES[provider()] || "";
   els.numSpeakers.disabled = provider() === "bhashini";
+  els.language.disabled = provider() !== "bhashini";
   const info = state.providerInfo[provider()];
   if (info && info.configured === false) {
     showError(LABELS[provider()] + " keys are not set yet. Add them to .env and restart the server.");
@@ -132,6 +134,7 @@ function setBusy(on) {
   els.provider.disabled = on;
   els.file.disabled = on;
   els.numSpeakers.disabled = on || provider() === "bhashini";
+  els.language.disabled = on || provider() !== "bhashini";
   show(els.lockHint, on);
 }
 
@@ -180,6 +183,7 @@ async function startTranscription(e) {
   form.append("file", f, f.name);
   form.append("speech_provider", provider());
   if (els.numSpeakers.value && provider() === "sarvam") form.append("num_speakers", els.numSpeakers.value);
+  if (els.language.value && provider() === "bhashini") form.append("language", els.language.value);
   try {
     const job = await uploadWithProgress(form);
     pollJob(job.job_id);

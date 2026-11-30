@@ -51,6 +51,8 @@ MAX_RETRIES = 2
 BACKOFF_SECONDS = (1.0, 2.0)
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 BHASHINI_LANGUAGES = {"en", "hi", "gu"}
+# Audio language detection script -> the one supported language written in it.
+SCRIPT_TO_LANGUAGE = {"deva": "hi", "gujr": "gu", "latn": "en"}
 
 
 def bhashini_language(value: str | None, default: str = "en") -> str:
@@ -399,15 +401,29 @@ class BhashiniClient:
 
     @staticmethod
     def _pick_language(predictions: list, min_confidence: float) -> str | None:
-        """Map an audio-lang-detection result to en/hi/gu (None = keep hint)."""
+        """Map an audio-lang-detection result to en/hi/gu (None = keep hint).
+
+        Measured Nov 2026 against bhashini/iitmandi/audio-lang-detection:
+          * Clips under ~1.5 s ("haan", "theek hai", "ha", "barabar", "yes")
+            come back as langCode "unknown" with score 0.0 in every language.
+            That means "too short to tell", not English.
+          * Short/medium clips often get a confident but wrong Indic label:
+            Hindi -> mr/kn, English -> pa, Gujarati -> bn. Devanagari is only
+            used by Hindi among our languages, so "mr"/"ne"/... map to hi.
+        """
         if not predictions:
             return None
         top = predictions[0] or {}
         code = (top.get("langCode") or "").lower()
+        script = (top.get("scriptCode") or "").lower()
         score = top.get("langScore")
         score = float(score) if isinstance(score, (int, float)) else 0.0
+        if code in ("", "unknown") or score <= 0.0:
+            return None
         if score >= min_confidence:
-            return code if code in BHASHINI_LANGUAGES else None
+            if code in BHASHINI_LANGUAGES:
+                return code
+            return SCRIPT_TO_LANGUAGE.get(script)
         # Indic speech is detected near-certainly; English scores low (and is
         # sometimes mislabelled, e.g. as Marathi), so uncertain means English.
         return "en"
@@ -441,9 +457,17 @@ class BhashiniClient:
             return None
 
     async def transcribe(
-        self, audio_path, duration_ms: int, language_hint: str | None = None
+        self,
+        audio_path,
+        duration_ms: int,
+        language_hint: str | None = None,
+        *,
+        detect: bool | None = None,
     ) -> tuple[str, int, str | None]:
+        """``detect=False`` skips language detection (caller already resolved it)."""
         started = time.monotonic()
+        if detect is None:
+            detect = self._settings.bhashini_language_detection
         language = bhashini_language(language_hint, self.default_language)
         sampling_rate = _wav_sample_rate(audio_path)
         trace(
@@ -457,7 +481,7 @@ class BhashiniClient:
         try:
             with open(audio_path, "rb") as fh:
                 audio_b64 = base64.b64encode(fh.read()).decode("ascii")
-            if self._settings.bhashini_language_detection:
+            if detect:
                 # Speculative: transcribe in the expected language while the
                 # language is detected; redo ASR only if the lead switched.
                 asr_task = asyncio.create_task(self._asr(audio_b64, language, sampling_rate))
