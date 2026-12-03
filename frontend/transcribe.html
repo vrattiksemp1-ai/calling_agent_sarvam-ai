@@ -44,6 +44,14 @@
         </label>
 
         <div class="upload-options">
+          <label for="audio-language">Spoken language
+            <select id="audio-language">
+              <option value="auto">Detect automatically</option>
+              <option value="gu">Gujarati</option>
+              <option value="hi">Hindi</option>
+              <option value="en">English</option>
+            </select>
+          </label>
           <label for="num-speakers">Number of speakers
             <select id="num-speakers">
               <option value="">Detect automatically</option>
@@ -78,6 +86,11 @@
             <button id="copy-btn" class="btn btn-secondary" type="button">Copy text</button>
           </div>
         </div>
+        <form id="speaker-names" class="speaker-names">
+          <p class="muted-text">Who is who? Type each person's name to show it instead of "Speaker 1, 2".</p>
+          <div id="speaker-name-fields" class="upload-options"></div>
+          <button id="save-names-btn" class="btn btn-secondary" type="submit">Save names</button>
+        </form>
         <pre id="transcript-text" class="transcript-text" tabindex="0" aria-label="Transcript"></pre>
       </div>
     </section>

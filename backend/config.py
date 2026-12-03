@@ -174,6 +174,16 @@ class Settings(BaseSettings):
     bhashini_diarization_overlap_seconds: float = 30.0
     bhashini_transcription_concurrency: int = 4
     bhashini_segment_max_seconds: float = 30.0
+    # Bhashini ASR writes English words in Gujarati/Devanagari script. When on,
+    # they are written in English using only free Bhashini services: glossary,
+    # then transliteration + English dictionary + round-trip check
+    # (backend/transcription/script_fix.py).
+    transcription_script_fix: bool = True
+    transcription_glossary_path: str = str(PROJECT_ROOT / "config" / "transcript_glossary.json")
+    bhashini_transliteration_service_id: str = "ai4bharat/indicxlit--cpu-fsv2"
+    # Per segment, re-run ASR in Hindi (Devanagari) when Bhashini language
+    # detection is confident the segment is Hindi (or Gujarati in a Hindi file).
+    bhashini_segment_language_switch: bool = True
 
     llm_provider: str = "sarvam"
     llm_base_url: str = "https://api.sarvam.ai"

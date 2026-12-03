@@ -412,8 +412,18 @@ class BhashiniClient:
         # sometimes mislabelled, e.g. as Marathi), so uncertain means English.
         return "en"
 
-    async def detect_language(self, audio_b64: str, fallback_language: str) -> str | None:
-        """Bhashini audio language detection; None when unavailable."""
+    async def detect_language(
+        self,
+        audio_b64: str,
+        fallback_language: str,
+        uncertain: str | None = "en",
+        min_confidence: float | None = None,
+    ) -> str | None:
+        """Bhashini audio language detection; None when unavailable.
+
+        ``uncertain`` is returned for low-confidence results (phone turns treat
+        those as English; file transcription passes None to keep its language).
+        """
         s = self._settings
         try:
             # Same inference endpoint + key as ASR (ALD is not a config-call task).
@@ -433,7 +443,11 @@ class BhashiniClient:
             results = (resp.json() or {}).get("pipelineResponse") or []
             outputs = (results[0] or {}).get("output") or [] if results else []
             predictions = (outputs[0] or {}).get("langPrediction") or [] if outputs else []
-            picked = self._pick_language(predictions, s.bhashini_ald_min_confidence)
+            picked = self._pick_language(predictions, min_confidence or s.bhashini_ald_min_confidence)
+            if picked == "en" and uncertain != "en":
+                top = (predictions or [{}])[0] or {}
+                if (top.get("langCode") or "").lower() != "en":
+                    picked = uncertain
             trace("stt.language_detected", provider="bhashini", predictions=predictions, picked=picked)
             return picked
         except Exception:  # noqa: BLE001 - detection is best-effort
@@ -441,8 +455,13 @@ class BhashiniClient:
             return None
 
     async def transcribe(
-        self, audio_path, duration_ms: int, language_hint: str | None = None
+        self,
+        audio_path,
+        duration_ms: int,
+        language_hint: str | None = None,
+        detect: bool | None = None,
     ) -> tuple[str, int, str | None]:
+        """``detect=False`` trusts ``language_hint`` (no per-clip language detection)."""
         started = time.monotonic()
         language = bhashini_language(language_hint, self.default_language)
         sampling_rate = _wav_sample_rate(audio_path)
@@ -457,7 +476,7 @@ class BhashiniClient:
         try:
             with open(audio_path, "rb") as fh:
                 audio_b64 = base64.b64encode(fh.read()).decode("ascii")
-            if self._settings.bhashini_language_detection:
+            if self._settings.bhashini_language_detection if detect is None else detect:
                 # Speculative: transcribe in the expected language while the
                 # language is detected; redo ASR only if the lead switched.
                 asr_task = asyncio.create_task(self._asr(audio_b64, language, sampling_rate))
@@ -494,6 +513,34 @@ class BhashiniClient:
                 "Speech-to-text failed on Bhashini. The audio may be unintelligible or the service is busy.",
                 details=str(exc)[:500],
             )
+
+    async def transliterate(
+        self, words: list[str], source: str, target: str, suggestions: int = 5
+    ) -> dict[str, list[str]]:
+        """Word-level transliteration (IndicXlit): word -> candidate spellings."""
+        url, auth_name, auth_value = await self.inference_endpoint()
+        out: dict[str, list[str]] = {}
+        for k in range(0, len(words), 100):
+            body = {
+                "pipelineTasks": [
+                    {
+                        "taskType": "transliteration",
+                        "config": {
+                            "language": {"sourceLanguage": source, "targetLanguage": target},
+                            "serviceId": self._settings.bhashini_transliteration_service_id,
+                            "isSentence": False,
+                            "numSuggestions": suggestions,
+                        },
+                    }
+                ],
+                "inputData": {"input": [{"source": w} for w in words[k : k + 100]]},
+            }
+            resp = await self._request_with_retry("POST", url, json=body, headers={auth_name: auth_value})
+            results = (resp.json() or {}).get("pipelineResponse") or [{}]
+            for row in (results[0] or {}).get("output") or []:
+                target_words = row.get("target") or []
+                out[row.get("source", "")] = [target_words] if isinstance(target_words, str) else list(target_words)
+        return out
 
     # ---------- TTS ----------
 

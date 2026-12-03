@@ -71,7 +71,10 @@ def fmt_time(seconds: float, long_form: bool) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if long_form else f"{m:02d}:{s:02d}"
 
 
-def render_text(transcript: Transcript, created: datetime | None = None) -> str:
+def render_text(
+    transcript: Transcript, created: datetime | None = None, names: dict[int, str] | None = None
+) -> str:
+    """``names`` maps speaker number to a person's name ("1" -> "Meet"); others stay "Speaker N"."""
     segments = merge_turns(transcript.segments)
     numbers = number_speakers(segments)
     long_form = transcript.duration >= 3600
@@ -93,7 +96,8 @@ def render_text(transcript: Transcript, created: datetime | None = None) -> str:
     for seg in segments:
         lines.append(
             f"[{fmt_time(seg.start, long_form)} - {fmt_time(seg.end, long_form)}] "
-            f"Speaker {numbers[seg.speaker]} ({seg.language or '?'}): {seg.text}"
+            f"{(names or {}).get(numbers[seg.speaker]) or f'Speaker {numbers[seg.speaker]}'} "
+            f"({seg.language or '?'}): {seg.text}"
         )
     if not segments:
         lines.append("(No speech was recognised in this file.)")

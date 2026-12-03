@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import tempfile
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
@@ -25,9 +26,10 @@ import httpx
 
 from backend.config import Settings
 from backend.errors import AppError, ProviderUnavailableError, SttError
-from backend.providers.bhashini_client import BhashiniClient
-from backend.transcription.audio_prep import downsample_wav_8k, slice_wav
+from backend.providers.bhashini_client import BHASHINI_LANGUAGES, BhashiniClient
+from backend.transcription.audio_prep import downsample_wav_8k, loud_regions, slice_wav
 from backend.transcription.models import Segment
+from backend.transcription.script_fix import ScriptFixer
 from backend.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -138,6 +140,43 @@ def absorb_minor_speakers(spans: list[Span], min_total_seconds: float = 4.0) -> 
     return out
 
 
+def fill_gaps(
+    spans: list[Span], regions: list[tuple[float, float]], min_len: float = 0.3, max_len: float = 30.0
+) -> list[Span]:
+    """Add spans for speech the diarization gave to nobody.
+
+    Measured Dec 2026: Bhashini diarization left 0.5-1 s of clear speech
+    uncovered between turns (a lost "હા"). Each uncovered loud stretch becomes
+    its own span, labelled with the nearest speaker. Extending a neighbouring
+    span over the gap instead lost the word again, so gaps stay separate.
+    """
+    covered: list[list[float]] = []  # union of all spans, sorted, non-overlapping
+    for _, s, e in sorted(spans, key=lambda sp: sp[1]):
+        if covered and s <= covered[-1][1]:
+            covered[-1][1] = max(covered[-1][1], e)
+        else:
+            covered.append([s, e])
+    starts = [c[0] for c in covered]
+    by_start = sorted(spans, key=lambda sp: sp[1])
+    span_starts = [sp[1] for sp in by_start]
+    added: list[Span] = []
+    for r0, r1 in regions:
+        pieces = [(r0, r1)]
+        for s, e in covered[max(0, bisect_right(starts, r0) - 1) : bisect_right(starts, r1)]:
+            pieces = [p for a, b in pieces for p in ((a, min(b, s)), (max(a, e), b)) if p[1] - p[0] > 0]
+        for a, b in pieces:
+            if b - a < min_len or not spans:
+                continue
+            # Spans are at most max_len long, so the nearest one starts within this window.
+            lo = max(0, bisect_right(span_starts, a - max_len - 60.0) - 1)
+            near = by_start[lo : bisect_right(span_starts, b + 60.0)] or by_start
+            nearest = min(near, key=lambda sp: max(0.0, sp[1] - b, a - sp[2]))[0]
+            n = max(1, int((b - a) // max_len) + 1)
+            step = (b - a) / n
+            added.extend((nearest, a + i * step, a + (i + 1) * step) for i in range(n))
+    return sorted(spans + added, key=lambda sp: sp[1])
+
+
 def tidy_spans(spans: list[Span], max_len: float, gap: float = 0.5, min_len: float = 0.3) -> list[Span]:
     """Merge a speaker's back-to-back spans, then cut long ones for ASR."""
     merged: list[list] = []
@@ -160,9 +199,12 @@ def tidy_spans(spans: list[Span], max_len: float, gap: float = 0.5, min_len: flo
 class BhashiniDiarizedTranscriber:
     provider = "bhashini"
 
-    def __init__(self, settings: Settings, client: BhashiniClient, http: httpx.AsyncClient | None = None):
+    def __init__(
+        self, settings: Settings, client: BhashiniClient, http: httpx.AsyncClient | None = None
+    ):
         self._s = settings
         self._client = client
+        self._script_fixer = ScriptFixer(client, settings.transcription_glossary_path)
         self._own = http is None
         self._http = http or httpx.AsyncClient(timeout=httpx.Timeout(180.0))
 
@@ -202,6 +244,7 @@ class BhashiniDiarizedTranscriber:
         duration: float,
         progress: Progress,
         num_speakers: int | None = None,  # Bhashini diarization has no such option
+        language: str | None = None,  # en | hi | gu; None/"auto" = detect once for the file
     ) -> tuple[list[Segment], list[str]]:
         notes: list[str] = []
         windows = plan_windows(
@@ -219,7 +262,10 @@ class BhashiniDiarizedTranscriber:
             stitched = stitch_windows(windows, per_window)
             if len(windows) > 1:
                 stitched = absorb_minor_speakers(stitched)
+            # Every span is transcribed, short back-channels included: the user
+            # wants every spoken line in the transcript, nothing filtered out.
             spans = tidy_spans(stitched, self._s.bhashini_segment_max_seconds)
+            spans = fill_gaps(spans, loud_regions(wav_16k), max_len=self._s.bhashini_segment_max_seconds)
             if len(windows) > 1:
                 # Measured Nov 2026: a 3-person, 30-minute test file came out as
                 # 11-14 speakers with ~73% of speech under the right label,
@@ -232,6 +278,26 @@ class BhashiniDiarizedTranscriber:
             if not spans:
                 return [], notes
 
+            # One ASR language for the whole file. Detecting per segment made
+            # short or noisy Gujarati clips fall back to the English model
+            # (low-confidence detection is treated as English), which returned
+            # wrong words.
+            if language in BHASHINI_LANGUAGES:
+                file_language = language
+            else:
+                progress("Detecting language", 0.4)
+                sample = tmp_dir / "lang_sample.wav"
+                first = spans[0][1]
+                slice_wav(wav_16k, first, min(duration, first + 25.0), sample)
+                detected = await self._client.detect_language(
+                    base64.b64encode(sample.read_bytes()).decode("ascii"), self._client.default_language
+                )
+                file_language = detected or self._client.default_language
+                notes.append(
+                    f"Language detected automatically: {file_language}. "
+                    "If the words look wrong, pick the language on the upload page and transcribe again."
+                )
+
             sem = asyncio.Semaphore(max(1, self._s.bhashini_transcription_concurrency))
             done = 0
             failed = 0
@@ -242,10 +308,13 @@ class BhashiniDiarizedTranscriber:
                 gid, s, e = span
                 async with sem:
                     piece = tmp_dir / f"seg_{index}.wav"
+                    # No padding: tested Dec 2026, 0.2 s pulled the other speaker's
+                    # "ઓકે"/"ઠીક છે" into the end of a turn.
                     seconds = slice_wav(wav_16k, s, e, piece)
                     try:
+                        lang = await self._segment_language(piece, seconds, file_language)
                         text, _, lang = await self._client.transcribe(
-                            piece, int(seconds * 1000), language_hint=self._s.default_language
+                            piece, int(seconds * 1000), language_hint=lang, detect=False
                         )
                         segments[index] = Segment(s, e, gid, text, lang)
                     except SttError:
@@ -263,7 +332,25 @@ class BhashiniDiarizedTranscriber:
             notes.append(f"{failed} of {len(spans)} speech segments could not be transcribed by Bhashini and are missing.")
             if failed == len(spans):
                 raise SttError("Bhashini could not transcribe any part of this file.")
-        return [s for s in segments if s is not None], notes
+        result = [s for s in segments if s is not None]
+        if self._s.transcription_script_fix:
+            progress("Writing English words in English", 0.97)
+            result = await self._script_fixer.fix(result)
+        return result, notes
+
+    async def _segment_language(self, piece: Path, seconds: float, file_language: str) -> str:
+        """Switch a segment between Gujarati and Hindi only on confident detection.
+
+        Tested Dec 2026: real turns of 4 s+ detect at 1.0; on 2 s clips the
+        detector guessed (Assamese 0.47) and a Gujarati "હા તો જઈ આવીએ કાલે"
+        came out as Hindi gibberish. Never switches to English: Bodhan in
+        English mode turned Gujarati speech into invented English sentences.
+        """
+        if not self._s.bhashini_segment_language_switch or seconds < 4.0 or file_language not in ("gu", "hi"):
+            return file_language
+        b64 = base64.b64encode(piece.read_bytes()).decode("ascii")
+        detected = await self._client.detect_language(b64, file_language, uncertain=None, min_confidence=0.99)
+        return detected if detected in ("gu", "hi") else file_language
 
     async def aclose(self) -> None:
         if self._own:

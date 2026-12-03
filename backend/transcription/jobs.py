@@ -33,6 +33,7 @@ class TranscriptionJob:
     filename: str
     provider: str
     num_speakers: int | None = None
+    language: str | None = None  # Bhashini ASR language (en|hi|gu); None = auto
     status: str = "queued"  # queued | running | completed | failed
     message: str = "Waiting to start"
     progress: float = 0.0
@@ -42,6 +43,9 @@ class TranscriptionJob:
     languages: list[str] = field(default_factory=list)
     text: str | None = None
     text_path: Path | None = None
+    transcript: Transcript | None = None  # kept so speakers can be renamed later
+    transcribed_at: datetime | None = None
+    speaker_names: dict[int, str] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
 
@@ -58,6 +62,7 @@ class TranscriptionJob:
             "speakers": self.speakers,
             "languages": self.languages,
             "transcript": self.text,
+            "speaker_names": {str(k): v for k, v in self.speaker_names.items()},
             "download_name": self.text_path.name if self.text_path else None,
             "elapsed_seconds": round((self.finished_at or time.time()) - self.created_at, 1),
         }
@@ -87,8 +92,12 @@ class TranscriptionService:
     def recent(self, limit: int = 20) -> list[TranscriptionJob]:
         return sorted(self._jobs.values(), key=lambda j: -j.created_at)[:limit]
 
-    def submit(self, upload: Path, filename: str, provider: str, num_speakers: int | None) -> TranscriptionJob:
-        job = TranscriptionJob(id=uuid.uuid4().hex[:16], filename=filename, provider=provider, num_speakers=num_speakers)
+    def submit(
+        self, upload: Path, filename: str, provider: str, num_speakers: int | None, language: str | None = None
+    ) -> TranscriptionJob:
+        job = TranscriptionJob(
+            id=uuid.uuid4().hex[:16], filename=filename, provider=provider, num_speakers=num_speakers, language=language
+        )
         self._jobs[job.id] = job
         task = asyncio.create_task(self._run(job, upload), name=f"transcribe-{job.id}")
         self._tasks.add(task)
@@ -116,7 +125,7 @@ class TranscriptionService:
                     await to_flac(self._s.ffmpeg_path, wav, flac)
                     segments = await transcriber.transcribe(flac, job.duration, progress, job.num_speakers)
                 else:
-                    segments, notes = await transcriber.transcribe(wav, job.duration, progress, job.num_speakers)
+                    segments, notes = await transcriber.transcribe(wav, job.duration, progress, job.num_speakers, job.language)
                 transcript = Transcript(
                     filename=job.filename,
                     provider=job.provider,
@@ -125,7 +134,8 @@ class TranscriptionService:
                     segments=segments,
                     notes=notes,
                 )
-                text = render_text(transcript, datetime.now())
+                job.transcript, job.transcribed_at = transcript, datetime.now()
+                text = render_text(transcript, job.transcribed_at)
                 self.output_dir.mkdir(parents=True, exist_ok=True)
                 path = self.output_dir / (
                     f"{_safe_stem(job.filename)}_{job.provider}_{datetime.now():%Y%m%d-%H%M%S}.txt"
@@ -149,6 +159,12 @@ class TranscriptionService:
             job.finished_at = time.time()
             shutil.rmtree(work, ignore_errors=True)
             upload.unlink(missing_ok=True)
+
+    def rename_speakers(self, job: TranscriptionJob, names: dict[int, str]) -> None:
+        """Show people's names instead of "Speaker N"; rewrites the saved .txt."""
+        job.speaker_names = {n: v for n, v in names.items() if v}
+        job.text = render_text(job.transcript, job.transcribed_at, job.speaker_names)
+        job.text_path.write_text(job.text, encoding="utf-8")
 
     def _ensure_temp(self) -> Path:
         path = self._s.resolved_temp_dir

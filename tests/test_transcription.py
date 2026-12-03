@@ -184,8 +184,9 @@ class FakeTranscriber:
         self.provider = provider
         self.seen = None
 
-    async def transcribe(self, path, duration, progress, num_speakers=None):
+    async def transcribe(self, path, duration, progress, num_speakers=None, language=None):
         self.seen = (path.suffix, round(duration, 1), num_speakers)
+        self.language = language
         progress("working", 0.5)
         segs = [Segment(0.0, 1.0, "x", "Hello there", "en"), Segment(1.2, 2.0, "y", "નમસ્તે", "gu")]
         return segs if self.provider == "sarvam" else (segs, ["note"])
@@ -255,3 +256,80 @@ def test_split_label_in_one_window_maps_to_the_same_person():
     # A 1-second "speaker" between two turns of the same person is folded in.
     glitch = [("g0", 0, 50), ("g9", 50, 51), ("g0", 51, 100), ("g1", 100, 160)]
     assert {g for g, _, _ in absorb_minor_speakers(glitch)} == {"g0", "g1"}
+
+
+# ---------- Bhashini file language ----------
+
+
+class _LangClient:
+    default_language = "en"
+
+    def __init__(self):
+        self.calls, self.detects = [], 0
+
+    async def detect_language(self, audio_b64, fallback):
+        self.detects += 1
+        return "gu"
+
+    async def transcribe(self, path, duration_ms, language_hint=None, detect=None):
+        self.calls.append((language_hint, detect))
+        return "નમસ્તે", 1, language_hint
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language, detects", [("gu", 0), (None, 1)])
+async def test_bhashini_file_uses_one_language_without_per_segment_detection(tmp_path, language, detects):
+    from backend.transcription.bhashini_diarized import BhashiniDiarizedTranscriber
+
+    client = _LangClient()
+    transcriber = BhashiniDiarizedTranscriber(make_settings(tmp_path), client, http=object())
+
+    async def diarize(path, offset):
+        return [("A", offset, offset + 3.0), ("B", offset + 3.5, offset + 6.0)]
+
+    transcriber._diarize_window = diarize
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(_wav_bytes(7.0))
+    segments, _ = await transcriber.transcribe(wav, 7.0, lambda m, f: None, None, language)
+    assert client.detects == detects
+    assert len(segments) == 2 and client.calls == [("gu", False), ("gu", False)]
+
+
+
+def test_fill_gaps_adds_speech_no_speaker_covered(tmp_path):
+    from backend.transcription.audio_prep import loud_regions
+    from backend.transcription.bhashini_diarized import fill_gaps
+
+    spans = [("a", 0.0, 3.0), ("b", 4.0, 6.0)]
+    # 3.5-3.9 is loud but nobody's: becomes a span for the nearest speaker (b).
+    assert fill_gaps(spans, [(0.5, 2.5), (3.5, 3.9), (5.9, 6.1)]) == [
+        ("a", 0.0, 3.0), ("b", 3.5, 3.9), ("b", 4.0, 6.0)
+    ]
+    # Pieces under 0.3 s (6.0-6.1) are ignored.
+    wav = tmp_path / "x.wav"
+    rate = 16000
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        quiet, loud = b"\x05\x00" * rate, b"\x00\x30" * rate
+        w.writeframes(quiet + loud + quiet)
+    (start, end), = loud_regions(wav)
+    assert 0.95 <= start <= 1.05 and 1.95 <= end <= 2.05
+
+
+def test_rename_speakers_rewrites_text_and_file(tmp_path):
+    from datetime import datetime
+
+    from backend.transcription.jobs import TranscriptionJob, TranscriptionService
+    from backend.transcription.models import Transcript, render_text
+
+    transcript = Transcript("call.mp4", "bhashini", "Bhashini", 5.0, [
+        Segment(0.0, 1.0, "g0", "hello", "en"), Segment(1.2, 2.0, "g1", "હા", "gu"),
+    ])
+    path = tmp_path / "call.txt"
+    job = TranscriptionJob(id="j", filename="call.mp4", provider="bhashini", status="completed",
+                           speakers=2, transcript=transcript, transcribed_at=datetime(2026, 12, 3), text_path=path)
+    TranscriptionService(make_settings(tmp_path), {}).rename_speakers(job, {1: "Meet", 2: ""})
+    assert "] Meet (en): hello" in job.text and "] Speaker 2 (gu): હા" in job.text
+    assert path.read_text(encoding="utf-8") == job.text
+    assert job.to_dict()["speaker_names"] == {"1": "Meet"}
+    assert "Speaker 1" in render_text(transcript)  # no names: unchanged format

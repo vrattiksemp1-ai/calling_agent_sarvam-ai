@@ -11,6 +11,7 @@ const els = {
   dropZone: $("drop-zone"),
   dropText: $("drop-text"),
   numSpeakers: $("num-speakers"),
+  language: $("audio-language"),
   notice: $("provider-notice"),
   btn: $("transcribe-btn"),
   error: $("error-box"),
@@ -23,6 +24,9 @@ const els = {
   download: $("download-btn"),
   copy: $("copy-btn"),
   text: $("transcript-text"),
+  namesForm: $("speaker-names"),
+  nameFields: $("speaker-name-fields"),
+  saveNames: $("save-names-btn"),
   recent: $("recent-list"),
 };
 
@@ -34,7 +38,7 @@ const NOTICES = {
 };
 const STATUS_BADGE = { ok: "ok", degraded: "warn", error: "err" };
 
-const state = { busy: false, pollTimer: null, providerInfo: {} };
+const state = { busy: false, pollTimer: null, providerInfo: {}, jobId: null };
 
 function show(el, on) { el.classList.toggle("hidden", !on); }
 function showError(msg) { els.error.textContent = msg; show(els.error, true); }
@@ -74,6 +78,7 @@ function formatSize(bytes) {
 function applyProvider() {
   els.notice.textContent = NOTICES[provider()] || "";
   els.numSpeakers.disabled = provider() === "bhashini";
+  els.language.disabled = provider() !== "bhashini";
   const info = state.providerInfo[provider()];
   if (info && info.configured === false) {
     showError(LABELS[provider()] + " keys are not set yet. Add them to .env and restart the server.");
@@ -132,6 +137,7 @@ function setBusy(on) {
   els.provider.disabled = on;
   els.file.disabled = on;
   els.numSpeakers.disabled = on || provider() === "bhashini";
+  els.language.disabled = on || provider() !== "bhashini";
   show(els.lockHint, on);
 }
 
@@ -179,6 +185,7 @@ async function startTranscription(e) {
   const form = new FormData();
   form.append("file", f, f.name);
   form.append("speech_provider", provider());
+  form.append("language", els.language.value || "auto");
   if (els.numSpeakers.value && provider() === "sarvam") form.append("num_speakers", els.numSpeakers.value);
   try {
     const job = await uploadWithProgress(form);
@@ -222,7 +229,48 @@ function renderResult(job) {
   els.text.textContent = job.transcript || "";
   els.download.href = `/api/transcriptions/${job.job_id}/download`;
   els.download.setAttribute("download", job.download_name || "transcript.txt");
+  renderNameFields(job);
   show(els.resultBox, true);
+}
+
+function renderNameFields(job) {
+  state.jobId = job.job_id;
+  els.nameFields.innerHTML = "";
+  const names = job.speaker_names || {};
+  for (let n = 1; n <= (job.speakers || 0); n++) {
+    const label = document.createElement("label");
+    label.textContent = "Speaker " + n + " ";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.maxLength = 40;
+    input.dataset.speaker = String(n);
+    input.value = names[n] || "";
+    input.placeholder = "Name";
+    label.appendChild(input);
+    els.nameFields.appendChild(label);
+  }
+  show(els.namesForm, (job.speakers || 0) > 0);
+}
+
+async function saveNames(e) {
+  e.preventDefault();
+  if (!state.jobId) return;
+  const names = {};
+  els.nameFields.querySelectorAll("input").forEach((i) => { names[i.dataset.speaker] = i.value.trim(); });
+  els.saveNames.disabled = true;
+  try {
+    const job = await api(`/api/transcriptions/${state.jobId}/speakers`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ names }),
+    });
+    clearError();
+    renderResult(job);
+  } catch (err) {
+    showError("Could not save names: " + err.message);
+  } finally {
+    els.saveNames.disabled = false;
+  }
 }
 
 async function loadRecent() {
@@ -271,6 +319,7 @@ els.provider.addEventListener("change", () => {
   applyProvider();
 });
 els.file.addEventListener("change", onFileChosen);
+els.namesForm.addEventListener("submit", saveNames);
 els.form.addEventListener("submit", startTranscription);
 els.copy.addEventListener("click", async () => {
   try {

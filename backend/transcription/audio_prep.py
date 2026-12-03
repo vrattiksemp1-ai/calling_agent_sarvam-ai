@@ -73,3 +73,41 @@ def downsample_wav_8k(source: Path, target: Path, start: float, end: float) -> N
         dst.setsampwidth(2)
         dst.setframerate(out_rate)
         dst.writeframes(out.tobytes())
+
+
+def loud_regions(path: Path, frame: float = 0.05, join_gap: float = 0.15) -> list[tuple[float, float]]:
+    """Stretches of a 16-bit mono WAV clearly louder than its own noise floor.
+
+    Threshold is 3x the 20th-percentile frame RMS (the background level of
+    this recording), so it adapts to quiet and noisy calls alike. Reads one
+    frame at a time and uses every 4th sample: measured on a 2-hour file,
+    loading it whole took 475 MB, more than a small Render instance has.
+    """
+    import array
+    from operator import mul
+
+    rms: list[float] = []
+    with wave.open(str(path), "rb") as w:
+        size = max(4, int(w.getframerate() * frame))
+        while True:
+            raw = w.readframes(size)
+            if len(raw) < size * 2:
+                break
+            chunk = array.array("h")
+            chunk.frombytes(raw)
+            sub = chunk[::4]
+            rms.append((sum(map(mul, sub, sub)) / len(sub)) ** 0.5)
+    if not rms:
+        return []
+    floor = sorted(rms)[len(rms) // 5]
+    threshold = max(3 * floor, 100.0)
+    regions: list[list[float]] = []
+    for i, value in enumerate(rms):
+        if value <= threshold:
+            continue
+        start, end = i * frame, (i + 1) * frame
+        if regions and start - regions[-1][1] <= join_gap:
+            regions[-1][1] = end
+        else:
+            regions.append([start, end])
+    return [(round(a, 3), round(b, 3)) for a, b in regions]
